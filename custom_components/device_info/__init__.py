@@ -31,6 +31,12 @@ from .overrides import clean_fields, plan_restore, plan_updates
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
+# Seconds to wait before saving after registry updates, so a burst is one write.
+SAVE_DELAY = 5
+# Registry changes that matter: the fields Device Info writes, and the name its
+# change is titled with.
+WATCHED_CHANGES = {*FIELDS, "name", "name_by_user"}
+
 type DeviceInfoConfigEntry = ConfigEntry[DeviceInfoRuntime]
 
 
@@ -51,6 +57,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: DeviceInfoConfigEntry) -
 
 async def async_unload_entry(hass: HomeAssistant, entry: DeviceInfoConfigEntry) -> bool:
     """Stop watching. The values stay on the devices."""
+    # Write a save that's still waiting, so a reload reads the latest record.
+    await entry.runtime_data.async_flush()
     return True
 
 
@@ -120,9 +128,11 @@ class DeviceInfoRuntime:
         self._store: Store[dict[str, Any]] = Store(hass, STORAGE_VERSION, STORAGE_KEY)
         # device id -> {"applied": {field: value}, "original": {field: value}}
         self.records: dict[str, dict[str, dict[str, Any]]] = {}
-        # Devices with a change, so registry updates of other devices are skipped.
-        self._device_ids: set[str] = set()
+        # Each device's change, read from the subentries whenever they change,
+        # so registry updates don't walk the subentries every time.
+        self._overrides: dict[str, dict[str, Any]] = {}
         self._unsub: Any = None
+        self._save_pending = False
 
     async def async_start(self) -> None:
         stored = await self._store.async_load() or {}
@@ -152,8 +162,7 @@ class DeviceInfoRuntime:
     async def async_reconcile(self) -> None:
         """Make every device match its change, and undo removed ones."""
         registry = dr.async_get(self.hass)
-        overrides = overrides_of(self.entry)
-        self._device_ids = set(overrides)
+        overrides = self._overrides = overrides_of(self.entry)
         changed = False
         for device_id in list(self.records):
             wanted = overrides.get(device_id, {}).get("fields", {})
@@ -170,6 +179,8 @@ class DeviceInfoRuntime:
                 changed = True
         for device_id in overrides:
             changed |= self._apply(registry, device_id, overrides)
+            if (device := registry.async_get(device_id)) is not None:
+                self._follow_name(device)
         if changed:
             await self._save()
 
@@ -201,26 +212,58 @@ class DeviceInfoRuntime:
 
     @callback
     def _wanted_event(self, event_data: Mapping[str, Any]) -> bool:
-        """Only a device with a change, created again or with a field rewritten."""
-        if event_data.get("device_id") not in self._device_ids:
+        """Only a device with a change: created again, a field rewritten or renamed."""
+        if event_data.get("device_id") not in self._overrides:
             return False
         action = event_data.get("action")
         if action == "create":
             # A removed device Home Assistant restored keeps its id.
             return True
         return action == "update" and bool(
-            set(event_data.get("changes") or {}) & set(FIELDS)
+            set(event_data.get("changes") or {}) & WATCHED_CHANGES
         )
 
     @callback
     def _device_updated(self, event: Event) -> None:
-        """The device's integration rewrote or re-added it: put the values back."""
+        """Put rewritten values back, and follow a renamed device."""
         device_id = event.data.get("device_id")
-        overrides = overrides_of(self.entry)
-        if not isinstance(device_id, str) or device_id not in overrides:
+        if not isinstance(device_id, str) or device_id not in self._overrides:
             return
-        if self._apply(dr.async_get(self.hass), device_id, overrides):
-            self.hass.async_create_task(self._save())
+        registry = dr.async_get(self.hass)
+        if self._apply(registry, device_id, self._overrides):
+            self._schedule_save()
+        if (device := registry.async_get(device_id)) is not None:
+            self._follow_name(device)
+
+    @callback
+    def _follow_name(self, device: dr.DeviceEntry) -> None:
+        """Title the device's change with the device's current name."""
+        name = device.name_by_user or device.name or device.id
+        for subentry in self.entry.subentries.values():
+            if (
+                subentry.subentry_type == SUBENTRY_OVERRIDE
+                and subentry.data.get(CONF_DEVICE_ID) == device.id
+                and subentry.title != name
+            ):
+                self.hass.config_entries.async_update_subentry(
+                    self.entry, subentry, title=name
+                )
+
+    @callback
+    def _schedule_save(self) -> None:
+        """Save soon: an integration reloading rewrites many devices at once."""
+        self._save_pending = True
+        self._store.async_delay_save(self._data_to_save, SAVE_DELAY)
+
+    @callback
+    def _data_to_save(self) -> dict[str, Any]:
+        return {"devices": self.records}
+
+    async def async_flush(self) -> None:
+        """Write a waiting save now."""
+        if self._save_pending:
+            await self._save()
 
     async def _save(self) -> None:
-        await self._store.async_save({"devices": self.records})
+        self._save_pending = False
+        await self._store.async_save(self._data_to_save())

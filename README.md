@@ -74,7 +74,8 @@ The device's page and the device list show your values from then on.
 
 ## Editing and undoing
 
-- **Edit details** (the gear next to the device under Device Info) changes the values. Clearing a field puts back what the integration set for it.
+- **Edit details** (the gear next to the device under Device Info) changes the values. Clearing a field puts back what the integration set for it. Choosing a device that already has details with **Add device** opens them for editing too.
+- Each device is listed under Device Info by its name, and follows it when you rename the device.
 - **Delete** the device from Device Info to put back everything the integration set.
 - Removing **Device Info** itself puts back every device it changed.
 

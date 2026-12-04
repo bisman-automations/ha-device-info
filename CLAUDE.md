@@ -11,12 +11,17 @@ changing anything.
 - `custom_components/device_info/`: the integration.
   - `__init__.py`: setup, unload, removal, and `DeviceInfoRuntime`, which
     writes each device's values, re-applies kept values when the device's
-    integration rewrites them (`EVENT_DEVICE_REGISTRY_UPDATED`), and restores
-    originals. `overrides_of(entry)` reads the subentries.
+    integration rewrites them (`EVENT_DEVICE_REGISTRY_UPDATED`), retitles a
+    device's subentry when the device is renamed, and restores originals.
+    `overrides_of(entry)` reads the subentries; the runtime keeps the result
+    (`_overrides`) from the last reconcile and the registry listener uses that.
+    Saves after registry updates wait `SAVE_DELAY` (`async_delay_save`) so a
+    burst is one write; unload flushes a waiting save.
   - `overrides.py`: pure logic, no Home Assistant imports: `clean_fields`,
     `plan_updates`, `plan_restore`.
   - `config_flow.py`: the hub (set up once, unique id `device_info`) and the
     `override` subentry flow (choose a device, then its details; reconfigure).
+    Choosing a device that already has a subentry edits that subentry.
   - `diagnostics.py`: each device's change, what was written and the originals.
     Serial numbers are redacted.
   - `const.py`: domain, `FIELDS`, storage key.

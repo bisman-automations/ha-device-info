@@ -10,6 +10,7 @@ from homeassistant.config_entries import (
     ConfigEntry,
     ConfigFlow,
     ConfigFlowResult,
+    ConfigSubentry,
     ConfigSubentryFlow,
     SubentryFlowResult,
 )
@@ -90,6 +91,8 @@ class DeviceDetailsFlow(ConfigSubentryFlow):
 
     def __init__(self) -> None:
         self._device_id: str | None = None
+        # The device's change, when the chosen device already has one.
+        self._existing: ConfigSubentry | None = None
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
@@ -100,12 +103,16 @@ class DeviceDetailsFlow(ConfigSubentryFlow):
             device_id = user_input[CONF_DEVICE_ID]
             if dr.async_get(self.hass).async_get(device_id) is None:
                 errors["base"] = "device_not_found"
-            elif any(
-                sub.unique_id == device_id
-                for sub in self._get_entry().subentries.values()
-            ):
-                return self.async_abort(reason="already_configured")
             else:
+                # A device that already has a change opens it for editing.
+                self._existing = next(
+                    (
+                        sub
+                        for sub in self._get_entry().subentries.values()
+                        if sub.unique_id == device_id
+                    ),
+                    None,
+                )
                 self._device_id = device_id
                 return await self.async_step_details()
         return self.async_show_form(
@@ -131,6 +138,17 @@ class DeviceDetailsFlow(ConfigSubentryFlow):
             fields = clean_fields(user_input)
             if not fields:
                 errors["base"] = "nothing_set"
+            elif self._existing is not None:
+                return self.async_update_and_abort(
+                    entry,
+                    self._existing,
+                    title=_device_name(device),
+                    data={
+                        CONF_DEVICE_ID: device.id,
+                        CONF_FIELDS: fields,
+                        CONF_KEEP: bool(user_input.get(CONF_KEEP)),
+                    },
+                )
             else:
                 return self.async_create_entry(
                     title=_device_name(device),
@@ -141,9 +159,14 @@ class DeviceDetailsFlow(ConfigSubentryFlow):
                     },
                     unique_id=device.id,
                 )
+        existing = self._existing
         return self.async_show_form(
             step_id="details",
-            data_schema=_fields_schema(user_input or {}, False),
+            data_schema=_fields_schema(
+                user_input
+                or (dict(existing.data.get(CONF_FIELDS) or {}) if existing else {}),
+                bool(existing.data.get(CONF_KEEP, False)) if existing else False,
+            ),
             errors=errors,
             description_placeholders=_placeholders(original, _device_name(device)),
         )

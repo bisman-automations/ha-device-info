@@ -129,17 +129,35 @@ async def test_fill_in_unknown_details_and_restore_them(hass) -> None:
     assert (restored.manufacturer, restored.model) == (None, None)
 
 
-async def test_the_same_device_cant_be_added_twice(hass) -> None:
+async def test_choosing_a_device_again_edits_its_change(hass) -> None:
+    """A device that already has a change opens it, filled in, for editing."""
     entry = await _setup(hass)
     device = _routine(hass)
-    await _add(hass, entry, device, manufacturer="SwitchBot", keep=False)
+    await _add(hass, entry, device, manufacturer="SwitchBot", keep=True)
     result = await hass.config_entries.subentries.async_init(
         (entry.entry_id, SUBENTRY_OVERRIDE), context={"source": SOURCE_USER}
     )
     result = await hass.config_entries.subentries.async_configure(
         result["flow_id"], user_input={CONF_DEVICE_ID: device.id}
     )
-    assert result["reason"] == "already_configured"
+    assert result["step_id"] == "details"
+    suggested = {
+        str(key): key.description["suggested_value"]
+        for key in result["data_schema"].schema
+        if key.description
+    }
+    assert suggested["manufacturer"] == "SwitchBot"
+    keep = next(k for k in result["data_schema"].schema if str(k) == CONF_KEEP)
+    assert keep.default() is True
+    result = await hass.config_entries.subentries.async_configure(
+        result["flow_id"], user_input={"model": "Curtain 3", CONF_KEEP: True}
+    )
+    await hass.async_block_till_done()
+    assert result["type"] == "abort"
+    assert result["reason"] == "reconfigure_successful"
+    assert len(entry.subentries) == 1
+    updated = dr.async_get(hass).async_get(device.id)
+    assert (updated.manufacturer, updated.model) == (None, "Curtain 3")
 
 
 async def test_an_empty_form_is_refused(hass) -> None:
@@ -258,8 +276,60 @@ async def test_other_devices_changing_are_not_looked_at(hass) -> None:
     ) as walked:
         registry.async_update_device(other.id, manufacturer="Acme")
         await hass.async_block_till_done()
-        assert not walked.called
+        # Our own device's update uses the changes read when they last changed.
         registry.async_update_device(device.id, manufacturer="Acme")
         await hass.async_block_till_done()
-        assert walked.called
+        assert not walked.called
     assert registry.async_get(device.id).manufacturer == "SwitchBot"
+
+
+async def test_renaming_the_device_renames_its_change(hass) -> None:
+    entry = await _setup(hass)
+    device = _routine(hass)
+    await _add(hass, entry, device, manufacturer="SwitchBot", keep=False)
+    dr.async_get(hass).async_update_device(device.id, name_by_user="Nursery Curtains")
+    await hass.async_block_till_done()
+    (subentry,) = entry.subentries.values()
+    assert subentry.title == "Nursery Curtains"
+    assert dr.async_get(hass).async_get(device.id).manufacturer == "SwitchBot"
+
+
+async def test_a_burst_of_rewrites_is_saved_once(hass, freezer) -> None:
+    """An integration reloading rewrites many devices; one write covers them."""
+    from datetime import timedelta
+
+    from pytest_homeassistant_custom_component.common import async_fire_time_changed
+
+    entry = await _setup(hass)
+    device = _routine(hass)
+    await _add(hass, entry, device, manufacturer="SwitchBot", keep=True)
+    registry = dr.async_get(hass)
+    runtime = entry.runtime_data
+    with patch.object(
+        runtime._store, "_async_write_data", wraps=runtime._store._async_write_data
+    ) as writes:
+        for value in ("Acme", "Other", "Third"):
+            registry.async_update_device(device.id, manufacturer=value)
+            await hass.async_block_till_done()
+        assert not writes.called
+        freezer.tick(timedelta(seconds=10))
+        async_fire_time_changed(hass)
+        await hass.async_block_till_done()
+        assert writes.call_count == 1
+    assert registry.async_get(device.id).manufacturer == "SwitchBot"
+
+
+async def test_a_waiting_save_is_written_on_reload(hass) -> None:
+    entry = await _setup(hass)
+    device = _routine(hass, manufacturer="Acme")
+    await _add(hass, entry, device, manufacturer="SwitchBot", keep=True)
+    registry = dr.async_get(hass)
+    registry.async_update_device(device.id, manufacturer="Other")
+    await hass.async_block_till_done()
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    # The reloaded entry still knows the original, so removing restores it.
+    (subentry,) = entry.subentries.values()
+    hass.config_entries.async_remove_subentry(entry, subentry.subentry_id)
+    await hass.async_block_till_done()
+    assert registry.async_get(device.id).manufacturer == "Acme"
